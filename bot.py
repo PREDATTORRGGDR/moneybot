@@ -85,7 +85,7 @@ db.execute("""CREATE TABLE IF NOT EXISTS comment_shots (
 # Какие сообщения о заказе получил каждый админ: нажал кнопку один, отметка появляется у всех
 db.execute("""CREATE TABLE IF NOT EXISTS admin_msgs (
     order_id INTEGER, chat_id INTEGER, message_id INTEGER, html TEXT, is_caption INTEGER)""")
-for _table, _new_cols in (("orders", ("amount REAL", "paid_at INTEGER", "done_at INTEGER")),
+for _table, _new_cols in (("orders", ("amount REAL", "paid_at INTEGER", "done_at INTEGER", "admin_id INTEGER")),
                           ("users", ("ref_by INTEGER", "ref_spent INTEGER DEFAULT 0"))):
     _cols = {r[1] for r in db.execute(f"PRAGMA table_info({_table})")}
     for _col in _new_cols:
@@ -112,7 +112,9 @@ DEFAULTS = {
     "price_rub": os.getenv("PRICE_RUB", ""),
     "ref_need": os.getenv("REF_NEED", "5"),
     "cmt_need": "100",
-    "m_stars": "1", "m_ton": "1", "m_card": "1", "m_ref": "1", "m_comments": "1",
+    "price_gift": "50",
+    "rr_next": "0",  # чей следующий заказ: индекс в ADMIN_IDS (по кругу, 50/50)
+    "m_stars": "1", "m_ton": "1", "m_card": "1", "m_ref": "1", "m_comments": "1", "m_gift": "1",
 }
 
 
@@ -136,6 +138,48 @@ def ref_need():
 
 def cmt_need():
     return int(cfg("cmt_need"))
+
+
+def price_gift():
+    return int(cfg("price_gift"))
+
+
+# 29.11.2026: оплату в боте заменили подарком админу в личку. Один раз выключаем Stars, карту и GRAM;
+# включить обратно можно в /admin → «Цены и способы оплаты».
+if db.execute("SELECT 1 FROM settings WHERE key='gift_switch_done'").fetchone() is None:
+    for _key in ("m_stars", "m_card", "m_ton"):
+        db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, '0')", (_key,))
+    db.execute("INSERT OR REPLACE INTO settings (key, value) VALUES ('gift_switch_done', '1')")
+    db.commit()
+
+
+def next_admin():
+    """Чья очередь: заказы делятся между админами по кругу, поровну."""
+    return ADMIN_IDS[int(cfg("rr_next")) % len(ADMIN_IDS)] if ADMIN_IDS else None
+
+
+def advance_admin():
+    """Очередь сдвигается, только когда заказ правда создан (повторный платёж очередь не съедает)."""
+    if ADMIN_IDS:
+        set_cfg("rr_next", (int(cfg("rr_next")) + 1) % len(ADMIN_IDS))
+
+
+def order_admins(o):
+    """Кому слать сообщения о заказе: назначенному админу, а у старых заказов без назначения всем."""
+    return [o["admin_id"]] if o and o["admin_id"] in ADMIN_IDS else ADMIN_IDS
+
+
+ADMIN_NICKS = {}  # admin_id -> @username (берём из профиля, кешируем)
+
+
+async def admin_nick(bot: Bot, admin_id):
+    if admin_id not in ADMIN_NICKS:
+        try:
+            ADMIN_NICKS[admin_id] = (await bot.get_chat(admin_id)).username or ""
+        except Exception:
+            logging.warning("no username for admin %s", admin_id, exc_info=True)
+            return ""
+    return ADMIN_NICKS[admin_id]
 
 
 def method_available(method):
@@ -164,23 +208,25 @@ def order(order_id):
 
 
 def new_order(user_id, username, recipient, method, amount, status="paid", charge_id=None, code=None):
-    """Заказ создаётся только когда оплата пришла (paid) или прислан чек (review)."""
+    """Заказ создаётся, когда оплата пришла (paid), прислан чек или скрины (review)
+    или оформлена заявка на оплату подарком (wait). Сразу назначается одному админу по кругу."""
     now = int(time.time())
     cur = db.execute(
-        "INSERT INTO orders (user_id, username, recipient, method, code, status, charge_id, amount, created, paid_at) "
-        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO orders (user_id, username, recipient, method, code, status, charge_id, amount, created, paid_at, "
+        "admin_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
         (user_id, username, recipient, method, code, status, charge_id, amount, now,
-         now if status == "paid" else None))
+         now if status == "paid" else None, next_admin()))
     db.commit()
+    advance_admin()
     return cur.lastrowid
 
 
 def set_status(order_id, status, charge_id=None, amount=None):
     now = int(time.time())
     db.execute("""UPDATE orders SET status=?, charge_id=COALESCE(?, charge_id), amount=COALESCE(?, amount),
-                  paid_at=CASE WHEN ?='paid' THEN ? ELSE paid_at END,
+                  paid_at=CASE WHEN ?='paid' OR (?='done' AND paid_at IS NULL) THEN ? ELSE paid_at END,
                   done_at=CASE WHEN ?='done' THEN ? ELSE done_at END WHERE id=?""",
-               (status, charge_id, amount, status, now, status, now, order_id))
+               (status, charge_id, amount, status, status, now, status, now, order_id))
     db.commit()
 
 
@@ -210,6 +256,9 @@ def main_kb():
 def main_text(user):
     name = f"@{user.username}" if user.username else html.escape(user.first_name)
     prices = []
+    if method_on("gift"):
+        prices.append(f"Стоимость {GRAM_AMOUNT.replace('.', ',')} GRAM: <b>подарок на {price_gift()}</b> ⭐️ "
+                      "(даришь админу в Telegram)")
     if method_on("stars"):
         prices.append(f"Стоимость {GRAM_AMOUNT.replace('.', ',')} GRAM: <b>{price_stars()}</b> ⭐️ <b>Stars</b>")
     if method_on("ton"):
@@ -323,8 +372,9 @@ async def notify_admins(bot: Bot, text, markup=None, skip=()):
 
 
 async def send_order_to_admins(bot: Bot, oid, text, markup, document=None):
-    """Сообщение о заказе всем админам с запоминанием, чтобы потом отметить решение у всех сразу."""
-    for admin in ADMIN_IDS:
+    """Сообщение о заказе назначенному админу (у старых заказов без назначения всем) с запоминанием,
+    чтобы потом отметить решение во всех копиях."""
+    for admin in order_admins(order(oid)):
         try:
             if document:
                 msg = await bot.send_document(admin, document, caption=text, reply_markup=markup)
@@ -507,10 +557,11 @@ async def ref_cb(cb: CallbackQuery, state: FSMContext, bot: Bot):
 
 # ---------- админка ----------
 
-STATUS_NAMES = {"review": "🧾 на проверке", "paid": "⏳ ждёт отправки",
+STATUS_NAMES = {"wait": "🎁 ждёт подарок", "review": "🧾 на проверке", "paid": "⏳ ждёт отправки",
                 "done": "✅ выполнен", "refunded": "↩️ возврат", "cancelled": "❌ отменён"}
-METHOD_NAMES = {"stars": "⭐ Stars", "ton": "🔷 GRAM", "card": "💳 карта", "ref": "🎁 за рефов",
-                "comments": "💬 за комменты"}
+METHOD_NAMES = {"gift": "🎁 подарок", "stars": "⭐ Stars", "ton": "🔷 GRAM", "card": "💳 карта",
+                "ref": "🎁 за рефов", "comments": "💬 за комменты"}
+IN_WORK = "('paid','wait')"  # заказы, по которым админу ещё надо что-то сделать
 
 
 def stats_text():
@@ -532,8 +583,10 @@ def stats_text():
                 since)
         free = q(f"SELECT COUNT(*) FROM orders WHERE method='ref' AND {paid_sql}", since)
         free_cmt = q(f"SELECT COUNT(*) FROM orders WHERE method='comments' AND {paid_sql}", since)
+        gifts = q(f"SELECT COALESCE(SUM(COALESCE(amount, 0)), 0) FROM orders WHERE method='gift' AND {paid_sql}", since)
         users = q("SELECT COUNT(*) FROM users WHERE first_seen >= ?", since)
-        money = (f"{stars:g} ⭐" + (f" + {gram:g} GRAM" if gram else "") + (f" + {rub:g} ₽" if rub else "")
+        money = ((f"{gifts:g} ⭐ подарками + " if gifts else "") + f"{stars:g} ⭐"
+                 + (f" + {gram:g} GRAM" if gram else "") + (f" + {rub:g} ₽" if rub else "")
                  + (f" + {free} за рефов" if free else "") + (f" + {free_cmt} за комменты" if free_cmt else ""))
         lines.append(f"<b>{name}:</b> продаж {cnt} · {money} · новых {users}")
 
@@ -552,15 +605,28 @@ def stats_text():
     ]
     for status, label in STATUS_NAMES.items():
         lines.append(f"{label}: {q('SELECT COUNT(*) FROM orders WHERE status=?', status)}")
+    lines.append("\n<b>По админам</b> (выполнено сегодня / всего · в работе):")
+    for a in ADMIN_IDS:
+        done_today = q("SELECT COUNT(*) FROM orders WHERE admin_id=? AND status='done' AND done_at >= ?", a, midnight)
+        done_all = q("SELECT COUNT(*) FROM orders WHERE admin_id=? AND status='done'", a)
+        work = q(f"SELECT COUNT(*) FROM orders WHERE admin_id=? AND status IN {IN_WORK}", a)
+        lines.append(f"@{ADMIN_NICKS.get(a) or a}: {done_today} / {done_all} · {work}")
     lines.append(f"\n<i>Обновлено {time.strftime('%d.%m %H:%M')}</i>")
     return "\n".join(lines)
 
 
-def admin_kb():
-    pending = db.execute("SELECT COUNT(*) FROM orders WHERE status='paid'").fetchone()[0]
+def my_work(uid):
+    """Заказы в работе у этого админа (и старые, ни на кого не назначенные)."""
+    return db.execute(f"SELECT * FROM orders WHERE status IN {IN_WORK} AND (admin_id=? OR admin_id IS NULL) "
+                      "ORDER BY id LIMIT 20", (uid,)).fetchall()
+
+
+def admin_kb(uid=None):
+    pending = len(my_work(uid)) if uid else db.execute(
+        f"SELECT COUNT(*) FROM orders WHERE status IN {IN_WORK}").fetchone()[0]
     return kb(
         [btn("🔄 Обновить", "adm:stats", style="primary")],
-        [btn(f"⏳ Ждут отправки ({pending})", "adm:pending", style="success" if pending else None)],
+        [btn(f"⏳ Мои заказы в работе ({pending})", "adm:pending", style="success" if pending else None)],
         [btn("📋 Все заказы", "adm:orders:0")],
         [btn("⚙️ Цены и способы оплаты", "adm:set")],
         [btn("📢 Рассылка всем", "adm:bc", style="primary")],
@@ -568,15 +634,17 @@ def admin_kb():
 
 
 @router.message(Command("admin"), F.from_user.id.in_(ADMIN_IDS))
-async def admin_cmd(m: Message, state: FSMContext):
+async def admin_cmd(m: Message, state: FSMContext, bot: Bot):
     await state.clear()
-    await m.answer(stats_text(), reply_markup=admin_kb())
+    for a in ADMIN_IDS:  # ники для строки «По админам»
+        await admin_nick(bot, a)
+    await m.answer(stats_text(), reply_markup=admin_kb(m.from_user.id))
 
 
 @router.callback_query(F.data == "adm:stats", F.from_user.id.in_(ADMIN_IDS))
 async def admin_refresh(cb: CallbackQuery):
     try:
-        await cb.message.edit_text(stats_text(), reply_markup=admin_kb())
+        await cb.message.edit_text(stats_text(), reply_markup=admin_kb(cb.from_user.id))
     except TelegramBadRequest:
         pass  # ничего не изменилось
     await cb.answer("Обновлено")
@@ -584,9 +652,9 @@ async def admin_refresh(cb: CallbackQuery):
 
 @router.callback_query(F.data == "adm:pending", F.from_user.id.in_(ADMIN_IDS))
 async def admin_pending(cb: CallbackQuery):
-    rows = db.execute("SELECT * FROM orders WHERE status='paid' ORDER BY id LIMIT 20").fetchall()
+    rows = my_work(cb.from_user.id)
     if not rows:
-        return await cb.answer("Все заказы отправлены 👌", show_alert=True)
+        return await cb.answer("У тебя нет заказов в работе 👌", show_alert=True)
     await cb.answer()
     for o in rows:
         text, markup = admin_card(o)
@@ -625,13 +693,14 @@ async def admin_orders(cb: CallbackQuery):
 async def admin_back(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     await cb.answer()
-    await edit_screen(cb.message, stats_text(), admin_kb())
+    await edit_screen(cb.message, stats_text(), admin_kb(cb.from_user.id))
 
 
 # ---------- админка: цены и способы оплаты ----------
 
 def settings_text():
     lines = ["⚙️ <b>Цены и способы оплаты</b>\n",
+             f"🎁 Подарок админу: <b>на {price_gift()} ⭐</b>",
              f"⭐ Цена в Stars: <b>{price_stars()}</b>",
              f"🔷 Цена в GRAM: <b>{cfg('price_ton') or 'не задана'}</b>",
              f"💳 Цена картой: <b>{(cfg('price_rub') + ' ₽') if cfg('price_rub') else 'не задана'}</b>",
@@ -650,8 +719,9 @@ def settings_kb():
         on = method_on(method)
         return btn(f"{'✅' if on else '❌'} {name}", f"set:t:{method}", style="success" if on else None)
 
-    rows = [[toggle("stars", "Stars"), toggle("ton", "GRAM")], [toggle("card", "Карта"), toggle("ref", "За рефов")],
-            [toggle("comments", "За комменты")],
+    rows = [[toggle("gift", "Подарком"), toggle("stars", "Stars")], [toggle("ton", "GRAM"), toggle("card", "Карта")],
+            [toggle("ref", "За рефов"), toggle("comments", "За комменты")],
+            [btn("✏️ Цена подарка", "set:e:price_gift", style="primary")],
             [btn("✏️ Цена Stars", "set:e:price_stars", style="primary")]]
     if TON_WALLET:
         rows.append([btn("✏️ Цена GRAM", "set:e:price_ton", style="primary")])
@@ -664,6 +734,7 @@ def settings_kb():
 
 
 SETTING_PROMPTS = {
+    "price_gift": "Пришли, на сколько ⭐ должен быть подарок (целое число), например <code>50</code>",
     "price_stars": "Пришли новую цену в Stars (целое число), например <code>35</code>",
     "price_ton": "Пришли новую цену в GRAM, например <code>0.2</code>",
     "price_rub": "Пришли новую цену в рублях, например <code>150</code>",
@@ -679,7 +750,7 @@ async def admin_settings(cb: CallbackQuery, state: FSMContext):
     await edit_screen(cb.message, settings_text(), settings_kb())
 
 
-@router.callback_query(F.data.regexp(r"^set:t:(stars|ton|card|ref|comments)$"), F.from_user.id.in_(ADMIN_IDS))
+@router.callback_query(F.data.regexp(r"^set:t:(gift|stars|ton|card|ref|comments)$"), F.from_user.id.in_(ADMIN_IDS))
 async def admin_toggle(cb: CallbackQuery):
     method = cb.data.split(":")[2]
     if not method_available(method):
@@ -689,7 +760,7 @@ async def admin_toggle(cb: CallbackQuery):
     await edit_screen(cb.message, settings_text(), settings_kb())
 
 
-@router.callback_query(F.data.regexp(r"^set:e:(price_stars|price_ton|price_rub|ref_need|cmt_need)$"),
+@router.callback_query(F.data.regexp(r"^set:e:(price_gift|price_stars|price_ton|price_rub|ref_need|cmt_need)$"),
                        F.from_user.id.in_(ADMIN_IDS))
 async def admin_edit(cb: CallbackQuery, state: FSMContext):
     key = cb.data.split(":")[2]
@@ -710,7 +781,7 @@ async def admin_edit_value(m: Message, state: FSMContext):
             value = format(Decimal(t).normalize(), "f")
         else:
             value = int(t)
-            ok = 1 <= value <= (100000 if key == "price_stars" else 1000)
+            ok = 1 <= value <= (100000 if key in ("price_stars", "price_gift") else 1000)
     except Exception:
         ok = False
     if not ok:
@@ -875,6 +946,8 @@ async def terms_cmd(m: Message, state: FSMContext):
 async def activation(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     rows = []
+    if method_on("gift"):
+        rows.append([btn(f"🎁 Оплатить подарком — {price_gift()} ⭐", "pay:gift", style="success")])
     if method_on("stars"):
         rows.append([btn(f"⭐ Оплата Stars — {price_stars()} ⭐", "pay:stars", style="success")])
     if method_on("ton"):
@@ -891,7 +964,7 @@ async def activation(cb: CallbackQuery, state: FSMContext):
     await replace(cb, text, kb(*rows))
 
 
-@router.callback_query(F.data.regexp(r"^pay:(stars|ton|card|ref|comments)$"))
+@router.callback_query(F.data.regexp(r"^pay:(gift|stars|ton|card|ref|comments)$"))
 async def ask_recipient(cb: CallbackQuery, state: FSMContext):
     method = cb.data.split(":")[1]
     if not method_on(method):
@@ -919,7 +992,8 @@ ADDRESS_RE = re.compile(r"^(?:[EUk0][Qf][A-Za-z0-9_-]{46}|-?\d:[0-9a-fA-F]{64})$
 async def confirm_screen(state: FSMContext, recipient):
     await state.update_data(recipient=recipient)
     data = await state.get_data()
-    price = {"stars": f"{price_stars()} ⭐", "card": f"{cfg('price_rub')} ₽", "ton": f"{cfg('price_ton')} GRAM",
+    price = {"gift": f"подарок на {price_gift()} ⭐ (подаришь админу, его ник покажу дальше)",
+             "stars": f"{price_stars()} ⭐", "card": f"{cfg('price_rub')} ₽", "ton": f"{cfg('price_ton')} GRAM",
              "ref": f"бесплатно (спишется {ref_need()} приглашённых)",
              "comments": f"бесплатно (за {cmt_need()} комментариев, дальше пришлёшь скриншоты)"}[data["method"]]
     text = ("📋 <b>Проверь заказ</b>\n\n"
@@ -977,6 +1051,13 @@ async def create_order(cb: CallbackQuery, state: FSMContext, bot: Bot):
                    (code, cb.from_user.id, cb.from_user.username, recipient, method, amount, int(time.time())))
         db.commit()
 
+    if method == "gift":
+        # Заявка сразу становится заказом «ждёт подарок» и достаётся одному админу по очереди.
+        oid = new_order(cb.from_user.id, cb.from_user.username, recipient, "gift", price_gift(),
+                        status="wait", code=code)
+        o = order(oid)
+        await replace(cb, *await gift_buyer_screen(bot, o))
+        return await send_order_to_admins(bot, oid, *admin_card(o))
     if method == "stars":
         # Счёт это отдельный тип сообщения, в него экран не превратить: экран становится шапкой заказа.
         # Получатель едет в payload, заказ создаётся только после оплаты.
@@ -1019,6 +1100,57 @@ async def create_order(cb: CallbackQuery, state: FSMContext, bot: Bot):
                           f"<code>{html.escape(recipient)}</code>\nСписано приглашённых: {need}.\n"
                           "Отправим в ближайшее время, бот пришлёт уведомление.", kb([HOME]))
         await on_paid(bot, oid, notify_buyer=False)
+
+
+# ---------- оплата подарком админу в личку ----------
+# Бот деньги не принимает: покупатель дарит подарок назначенному админу в Telegram,
+# админ получает подарок, отправляет GRAM и жмёт «Подарок получен, GRAM отправил».
+
+async def gift_buyer_screen(bot: Bot, o):
+    nick = await admin_nick(bot, o["admin_id"]) if o["admin_id"] else ""
+    who = f"@{nick}" if nick else "админу"
+    text = ("🎁 <b>Заявка принята!</b>\n\n"
+            f"Чтобы оплатить, подари {who} в Telegram <b>подарок на {int(o['amount'] or price_gift())} ⭐</b> "
+            f"и напиши ему код заявки: <code>{o['code']}</code>\n\n"
+            f"Получатель: <code>{html.escape(o['recipient'])}</code>\n"
+            f"Получит: <b>{GRAM_AMOUNT} GRAM</b>\n\n"
+            "Как только админ получит подарок, он отправит GRAM, и бот пришлёт уведомление.")
+    rows = [[btn(f"✉️ Написать {who}", url=f"https://t.me/{nick}", style="success")]] if nick else []
+    rows.append([HOME])
+    return text, kb(*rows)
+
+
+@router.callback_query(F.data.regexp(r"^pass:\d+$"), F.from_user.id.in_(ADMIN_IDS))
+async def pass_order(cb: CallbackQuery, bot: Bot):
+    """Назначенный админ занят: заказ уходит другому, покупателю приходит новый ник для лички."""
+    o = order(int(cb.data.split(":")[1]))
+    if not o or o["status"] not in ("wait", "paid", "review"):
+        return await cb.answer("Заказ уже обработан", show_alert=True)
+    others = [a for a in ADMIN_IDS if a != o["admin_id"]]
+    if not others:
+        return await cb.answer("Передать некому: админ один", show_alert=True)
+    to = others[0]
+    db.execute("UPDATE orders SET admin_id=? WHERE id=?", (to, o["id"]))
+    db.commit()
+    await cb.answer("Передано")
+    nick = await admin_nick(bot, to)
+    marked = await mark_order(bot, o["id"], f"🔁 Передано @{nick or to}", cb.from_user.first_name)
+    if (cb.message.chat.id, cb.message.message_id) not in marked:
+        try:
+            await cb.message.edit_text(cb.message.html_text + f"\n\n<b>🔁 Передано @{html.escape(nick or str(to))}</b>")
+        except TelegramBadRequest:
+            pass
+    o = order(o["id"])
+    text, markup = admin_card(o)
+    await send_order_to_admins(bot, o["id"], f"🔁 <b>Тебе передали заказ</b> от {html.escape(cb.from_user.first_name)}\n\n"
+                                             + text, markup)
+    if o["method"] == "gift" and o["status"] == "wait":  # покупатель должен писать уже другому админу
+        try:
+            text, markup = await gift_buyer_screen(bot, o)
+            await bot.send_message(o["user_id"], "🔁 Твою заявку передали другому админу.\n\n" + text,
+                                   reply_markup=markup)
+        except Exception:
+            logging.warning("buyer notify %s failed", o["user_id"], exc_info=True)
 
 
 # ---------- бесплатно за комментарии в TikTok ----------
@@ -1136,8 +1268,9 @@ async def send_shots_to_admins(bot: Bot, oid, user, recipient):
             "Скриншоты ниже, кнопки в конце.")
     markup = kb([btn("✅ Засчитать", f"cmt_ok:{oid}", style="success")],
                 [btn("❌ Отклонить", f"cmt_no:{oid}", style="danger")],
+                [btn("🔁 Передать другому админу", f"pass:{oid}")],
                 [btn("🔍 Найти покупателя", f"who:{user.id}", style="primary")])
-    for admin in ADMIN_IDS:
+    for admin in order_admins(order(oid)):  # только назначенному админу
         try:
             await tg_call(lambda: bot.send_message(admin, head))
             for kind, media_cls, single in (("photo", InputMediaPhoto, bot.send_photo),
@@ -1346,7 +1479,7 @@ async def on_paid(bot: Bot, oid, notify_buyer=True):
 
 
 def admin_card(o):
-    """Карточка оплаченного заказа для админа с кнопками."""
+    """Карточка заказа для назначенного админа с кнопками."""
     oid = o["id"]
     who = f"@{o['username']}" if o["username"] else f"id {o['user_id']}"
     unit = {"stars": "⭐", "card": "₽ картой", "ref": "приглашённых (бесплатно)",
@@ -1355,20 +1488,34 @@ def admin_card(o):
     amount = float(o["amount"] if o["amount"] is not None else fallback)
     second = btn("↩️ Вернуть Stars", f"refund:{oid}", style="danger") if o["method"] == "stars" \
         else btn("❌ Отменить", f"cancel:{oid}", style="danger")
-    text = (f"🆕 <b>Заказ #{oid}</b>\n"
-            f"Покупатель: {html.escape(who)} (<code>{o['user_id']}</code>)\n"
-            f"Получатель: <code>{html.escape(o['recipient'])}</code>\n"
-            f"Отправить: <b>{GRAM_AMOUNT} GRAM</b>\nОплачено: {amount:g} {unit}")
-    return text, kb([btn("✅ Отправил", f"done:{oid}", style="success")], [second],
-                    [btn("🔍 Найти покупателя", f"who:{o['user_id']}", style="primary")])
+    if o["method"] == "gift":
+        text = (f"🎁 <b>Заказ #{oid}, оплата подарком (твой)</b>\n"
+                f"Покупатель: {html.escape(who)} (<code>{o['user_id']}</code>)\n"
+                f"Получатель: <code>{html.escape(o['recipient'])}</code>\n"
+                f"Код заявки: <code>{o['code']}</code>\n"
+                f"Ждём подарок на <b>{amount:g} ⭐</b>, потом отправь <b>{GRAM_AMOUNT} GRAM</b>.\n"
+                "Покупатель напишет тебе в личку.")
+        first = btn("✅ Подарок получен, GRAM отправил", f"done:{oid}", style="success")
+    else:
+        text = (f"🆕 <b>Заказ #{oid}</b>\n"
+                f"Покупатель: {html.escape(who)} (<code>{o['user_id']}</code>)\n"
+                f"Получатель: <code>{html.escape(o['recipient'])}</code>\n"
+                f"Отправить: <b>{GRAM_AMOUNT} GRAM</b>\nОплачено: {amount:g} {unit}")
+        first = btn("✅ Отправил", f"done:{oid}", style="success")
+    rows = [[first], [second]]
+    if len(ADMIN_IDS) > 1:
+        rows.append([btn("🔁 Передать другому админу", f"pass:{oid}")])
+    rows.append([btn("🔍 Найти покупателя", f"who:{o['user_id']}", style="primary")])
+    return text, kb(*rows)
 
 
 @router.callback_query(F.data.regexp(r"^(done|refund|cancel):\d+$"), F.from_user.id.in_(ADMIN_IDS))
 async def admin_action(cb: CallbackQuery, bot: Bot):
     action, oid = cb.data.split(":")
     o = order(int(oid))
-    if o["status"] != "paid":
-        return await cb.answer(f"Заказ уже обработан: {o['status']}", show_alert=True)
+    # оплаченный заказ или заявка «ждёт подарок» (её можно выполнить или отменить, вернуть Stars нельзя)
+    if not (o["status"] == "paid" or (o["status"] == "wait" and action != "refund")):
+        return await cb.answer(f"Заказ уже обработан: {STATUS_NAMES.get(o['status'], o['status'])}", show_alert=True)
 
     if action == "done":
         set_status(o["id"], "done")
