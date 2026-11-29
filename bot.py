@@ -1110,8 +1110,7 @@ async def gift_buyer_screen(bot: Bot, o):
     nick = await admin_nick(bot, o["admin_id"]) if o["admin_id"] else ""
     who = f"@{nick}" if nick else "админу"
     text = ("🎁 <b>Заявка принята!</b>\n\n"
-            f"Чтобы оплатить, подари {who} в Telegram <b>подарок на {int(o['amount'] or price_gift())} ⭐</b> "
-            f"и напиши ему код заявки: <code>{o['code']}</code>\n\n"
+            f"Чтобы оплатить, подари {who} в Telegram <b>подарок на {int(o['amount'] or price_gift())} ⭐</b>.\n\n"
             f"Получатель: <code>{html.escape(o['recipient'])}</code>\n"
             f"Получит: <b>{GRAM_AMOUNT} GRAM</b>\n\n"
             "Как только админ получит подарок, он отправит GRAM, и бот пришлёт уведомление.")
@@ -1492,9 +1491,8 @@ def admin_card(o):
         text = (f"🎁 <b>Заказ #{oid}, оплата подарком (твой)</b>\n"
                 f"Покупатель: {html.escape(who)} (<code>{o['user_id']}</code>)\n"
                 f"Получатель: <code>{html.escape(o['recipient'])}</code>\n"
-                f"Код заявки: <code>{o['code']}</code>\n"
                 f"Ждём подарок на <b>{amount:g} ⭐</b>, потом отправь <b>{GRAM_AMOUNT} GRAM</b>.\n"
-                "Покупатель напишет тебе в личку.")
+                "Покупатель подарит подарок со своего аккаунта, сверяй по нику и ID выше.")
         first = btn("✅ Подарок получен, GRAM отправил", f"done:{oid}", style="success")
     else:
         text = (f"🆕 <b>Заказ #{oid}</b>\n"
