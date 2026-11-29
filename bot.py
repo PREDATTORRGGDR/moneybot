@@ -257,8 +257,8 @@ def main_text(user):
     name = f"@{user.username}" if user.username else html.escape(user.first_name)
     prices = []
     if method_on("gift"):
-        prices.append(f"Стоимость {GRAM_AMOUNT.replace('.', ',')} GRAM: <b>подарок на {price_gift()}</b> ⭐️ "
-                      "(даришь админу в Telegram)")
+        prices.append(f"Стоимость {GRAM_AMOUNT.replace('.', ',')} GRAM: <b>{price_gift()}</b> ⭐️ "
+                      "(отправляешь звёзды админу по нику)")
     if method_on("stars"):
         prices.append(f"Стоимость {GRAM_AMOUNT.replace('.', ',')} GRAM: <b>{price_stars()}</b> ⭐️ <b>Stars</b>")
     if method_on("ton"):
@@ -557,9 +557,9 @@ async def ref_cb(cb: CallbackQuery, state: FSMContext, bot: Bot):
 
 # ---------- админка ----------
 
-STATUS_NAMES = {"wait": "🎁 ждёт подарок", "review": "🧾 на проверке", "paid": "⏳ ждёт отправки",
+STATUS_NAMES = {"wait": "⭐ ждёт звёзды", "review": "🧾 на проверке", "paid": "⏳ ждёт отправки",
                 "done": "✅ выполнен", "refunded": "↩️ возврат", "cancelled": "❌ отменён"}
-METHOD_NAMES = {"gift": "🎁 подарок", "stars": "⭐ Stars", "ton": "🔷 GRAM", "card": "💳 карта",
+METHOD_NAMES = {"gift": "⭐ звёзды админу", "stars": "⭐ Stars", "ton": "🔷 GRAM", "card": "💳 карта",
                 "ref": "🎁 за рефов", "comments": "💬 за комменты"}
 IN_WORK = "('paid','wait')"  # заказы, по которым админу ещё надо что-то сделать
 
@@ -585,7 +585,7 @@ def stats_text():
         free_cmt = q(f"SELECT COUNT(*) FROM orders WHERE method='comments' AND {paid_sql}", since)
         gifts = q(f"SELECT COALESCE(SUM(COALESCE(amount, 0)), 0) FROM orders WHERE method='gift' AND {paid_sql}", since)
         users = q("SELECT COUNT(*) FROM users WHERE first_seen >= ?", since)
-        money = ((f"{gifts:g} ⭐ подарками + " if gifts else "") + f"{stars:g} ⭐"
+        money = ((f"{gifts:g} ⭐ админам + " if gifts else "") + f"{stars:g} ⭐"
                  + (f" + {gram:g} GRAM" if gram else "") + (f" + {rub:g} ₽" if rub else "")
                  + (f" + {free} за рефов" if free else "") + (f" + {free_cmt} за комменты" if free_cmt else ""))
         lines.append(f"<b>{name}:</b> продаж {cnt} · {money} · новых {users}")
@@ -700,7 +700,7 @@ async def admin_back(cb: CallbackQuery, state: FSMContext):
 
 def settings_text():
     lines = ["⚙️ <b>Цены и способы оплаты</b>\n",
-             f"🎁 Подарок админу: <b>на {price_gift()} ⭐</b>",
+             f"⭐ Звёздами админу: <b>{price_gift()} ⭐</b>",
              f"⭐ Цена в Stars: <b>{price_stars()}</b>",
              f"🔷 Цена в GRAM: <b>{cfg('price_ton') or 'не задана'}</b>",
              f"💳 Цена картой: <b>{(cfg('price_rub') + ' ₽') if cfg('price_rub') else 'не задана'}</b>",
@@ -719,9 +719,9 @@ def settings_kb():
         on = method_on(method)
         return btn(f"{'✅' if on else '❌'} {name}", f"set:t:{method}", style="success" if on else None)
 
-    rows = [[toggle("gift", "Подарком"), toggle("stars", "Stars")], [toggle("ton", "GRAM"), toggle("card", "Карта")],
+    rows = [[toggle("gift", "Звёздами админу"), toggle("stars", "Stars в боте")], [toggle("ton", "GRAM"), toggle("card", "Карта")],
             [toggle("ref", "За рефов"), toggle("comments", "За комменты")],
-            [btn("✏️ Цена подарка", "set:e:price_gift", style="primary")],
+            [btn("✏️ Сколько звёзд админу", "set:e:price_gift", style="primary")],
             [btn("✏️ Цена Stars", "set:e:price_stars", style="primary")]]
     if TON_WALLET:
         rows.append([btn("✏️ Цена GRAM", "set:e:price_ton", style="primary")])
@@ -734,7 +734,7 @@ def settings_kb():
 
 
 SETTING_PROMPTS = {
-    "price_gift": "Пришли, на сколько ⭐ должен быть подарок (целое число), например <code>50</code>",
+    "price_gift": "Пришли, сколько звёзд покупатель отправляет админу (целое число), например <code>50</code>",
     "price_stars": "Пришли новую цену в Stars (целое число), например <code>35</code>",
     "price_ton": "Пришли новую цену в GRAM, например <code>0.2</code>",
     "price_rub": "Пришли новую цену в рублях, например <code>150</code>",
@@ -947,7 +947,7 @@ async def activation(cb: CallbackQuery, state: FSMContext):
     await state.clear()
     rows = []
     if method_on("gift"):
-        rows.append([btn(f"🎁 Оплатить подарком — {price_gift()} ⭐", "pay:gift", style="success")])
+        rows.append([btn(f"⭐ Оплатить звёздами — {price_gift()} ⭐", "pay:gift", style="success")])
     if method_on("stars"):
         rows.append([btn(f"⭐ Оплата Stars — {price_stars()} ⭐", "pay:stars", style="success")])
     if method_on("ton"):
@@ -992,7 +992,7 @@ ADDRESS_RE = re.compile(r"^(?:[EUk0][Qf][A-Za-z0-9_-]{46}|-?\d:[0-9a-fA-F]{64})$
 async def confirm_screen(state: FSMContext, recipient):
     await state.update_data(recipient=recipient)
     data = await state.get_data()
-    price = {"gift": f"подарок на {price_gift()} ⭐ (подаришь админу, его ник покажу дальше)",
+    price = {"gift": f"{price_gift()} ⭐ (отправишь звёзды админу, его ник покажу дальше)",
              "stars": f"{price_stars()} ⭐", "card": f"{cfg('price_rub')} ₽", "ton": f"{cfg('price_ton')} GRAM",
              "ref": f"бесплатно (спишется {ref_need()} приглашённых)",
              "comments": f"бесплатно (за {cmt_need()} комментариев, дальше пришлёшь скриншоты)"}[data["method"]]
@@ -1102,18 +1102,22 @@ async def create_order(cb: CallbackQuery, state: FSMContext, bot: Bot):
         await on_paid(bot, oid, notify_buyer=False)
 
 
-# ---------- оплата подарком админу в личку ----------
-# Бот деньги не принимает: покупатель дарит подарок назначенному админу в Telegram,
-# админ получает подарок, отправляет GRAM и жмёт «Подарок получен, GRAM отправил».
+# ---------- оплата звёздами админу (метод 'gift') ----------
+# Бот деньги не принимает: покупатель отправляет звёзды назначенному админу по нику
+# (если звёздами не выходит, дарит подарок на ту же сумму). Админ получил, отправил GRAM,
+# жмёт «Звёзды получены, GRAM отправил».
 
 async def gift_buyer_screen(bot: Bot, o):
     nick = await admin_nick(bot, o["admin_id"]) if o["admin_id"] else ""
     who = f"@{nick}" if nick else "админу"
     text = ("🎁 <b>Заявка принята!</b>\n\n"
-            f"Чтобы оплатить, подари {who} в Telegram <b>подарок на {int(o['amount'] or price_gift())} ⭐</b>.\n\n"
+            f"Чтобы оплатить, отправь {who} <b>{int(o['amount'] or price_gift())} звёзд</b> "
+            "(в профиле: «Подарок» → «Звёзды»).\n"
+            f"Если звёздами не получается, просто подари {who} любой подарок "
+            f"на {int(o['amount'] or price_gift())} ⭐.\n\n"
             f"Получатель: <code>{html.escape(o['recipient'])}</code>\n"
             f"Получит: <b>{GRAM_AMOUNT} GRAM</b>\n\n"
-            "Как только админ получит подарок, он отправит GRAM, и бот пришлёт уведомление.")
+            "Как только админ получит звёзды, он отправит GRAM, и бот пришлёт уведомление.")
     rows = [[btn(f"✉️ Написать {who}", url=f"https://t.me/{nick}", style="success")]] if nick else []
     rows.append([HOME])
     return text, kb(*rows)
@@ -1488,12 +1492,13 @@ def admin_card(o):
     second = btn("↩️ Вернуть Stars", f"refund:{oid}", style="danger") if o["method"] == "stars" \
         else btn("❌ Отменить", f"cancel:{oid}", style="danger")
     if o["method"] == "gift":
-        text = (f"🎁 <b>Заказ #{oid}, оплата подарком (твой)</b>\n"
+        text = (f"⭐ <b>Заказ #{oid}, оплата звёздами тебе</b>\n"
                 f"Покупатель: {html.escape(who)} (<code>{o['user_id']}</code>)\n"
                 f"Получатель: <code>{html.escape(o['recipient'])}</code>\n"
-                f"Ждём подарок на <b>{amount:g} ⭐</b>, потом отправь <b>{GRAM_AMOUNT} GRAM</b>.\n"
-                "Покупатель подарит подарок со своего аккаунта, сверяй по нику и ID выше.")
-        first = btn("✅ Подарок получен, GRAM отправил", f"done:{oid}", style="success")
+                f"Ждём <b>{amount:g} ⭐</b> звёздами (или подарок на эту сумму), "
+                f"потом отправь <b>{GRAM_AMOUNT} GRAM</b>.\n"
+                "Звёзды придут с аккаунта покупателя, сверяй по нику и ID выше.")
+        first = btn("✅ Звёзды получены, GRAM отправил", f"done:{oid}", style="success")
     else:
         text = (f"🆕 <b>Заказ #{oid}</b>\n"
                 f"Покупатель: {html.escape(who)} (<code>{o['user_id']}</code>)\n"
