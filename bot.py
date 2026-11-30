@@ -85,7 +85,9 @@ db.execute("""CREATE TABLE IF NOT EXISTS comment_shots (
 # Какие сообщения о заказе получил каждый админ: нажал кнопку один, отметка появляется у всех
 db.execute("""CREATE TABLE IF NOT EXISTS admin_msgs (
     order_id INTEGER, chat_id INTEGER, message_id INTEGER, html TEXT, is_caption INTEGER)""")
-for _table, _new_cols in (("orders", ("amount REAL", "paid_at INTEGER", "done_at INTEGER", "admin_id INTEGER")),
+for _table, _new_cols in (("orders", ("amount REAL", "paid_at INTEGER", "done_at INTEGER", "admin_id INTEGER",
+                                      # оплата звёздами админу: до какого времени ждём и где экран с таймером
+                                      "pay_deadline INTEGER", "buyer_msg INTEGER", "buyer_caption INTEGER")),
                           ("users", ("ref_by INTEGER", "ref_spent INTEGER DEFAULT 0"))):
     _cols = {r[1] for r in db.execute(f"PRAGMA table_info({_table})")}
     for _col in _new_cols:
@@ -209,7 +211,7 @@ def order(order_id):
 
 def new_order(user_id, username, recipient, method, amount, status="paid", charge_id=None, code=None):
     """Заказ создаётся, когда оплата пришла (paid), прислан чек или скрины (review)
-    или оформлена заявка на оплату подарком (wait). Сразу назначается одному админу по кругу."""
+    или оформлена заявка на оплату звёздами админу (wait). Каждый заказ достаётся одному админу по кругу."""
     now = int(time.time())
     cur = db.execute(
         "INSERT INTO orders (user_id, username, recipient, method, code, status, charge_id, amount, created, paid_at, "
@@ -557,8 +559,8 @@ async def ref_cb(cb: CallbackQuery, state: FSMContext, bot: Bot):
 
 # ---------- админка ----------
 
-STATUS_NAMES = {"wait": "⭐ ждёт звёзды", "review": "🧾 на проверке", "paid": "⏳ ждёт отправки",
-                "done": "✅ выполнен", "refunded": "↩️ возврат", "cancelled": "❌ отменён"}
+STATUS_NAMES = {"wait": "⭐ ждёт звёзды", "expired": "⌛ не оплачено за 10 мин", "review": "🧾 на проверке",
+                "paid": "⏳ ждёт отправки", "done": "✅ выполнен", "refunded": "↩️ возврат", "cancelled": "❌ отменён"}
 METHOD_NAMES = {"gift": "⭐ звёзды админу", "stars": "⭐ Stars", "ton": "🔷 GRAM", "card": "💳 карта",
                 "ref": "🎁 за рефов", "comments": "💬 за комменты"}
 IN_WORK = "('paid','wait')"  # заказы, по которым админу ещё надо что-то сделать
@@ -1052,11 +1054,22 @@ async def create_order(cb: CallbackQuery, state: FSMContext, bot: Bot):
         db.commit()
 
     if method == "gift":
-        # Заявка сразу становится заказом «ждёт подарок» и достаётся одному админу по очереди.
+        # Заявка сразу становится заказом «ждёт звёзды», достаётся одному админу, и пошёл таймер на оплату.
         oid = new_order(cb.from_user.id, cb.from_user.username, recipient, "gift", price_gift(),
                         status="wait", code=code)
+        db.execute("UPDATE orders SET pay_deadline=? WHERE id=?", (int(time.time()) + GIFT_TIMEOUT, oid))
+        db.commit()
         o = order(oid)
-        await replace(cb, *await gift_buyer_screen(bot, o))
+        text, markup = await gift_buyer_screen(bot, o)
+        await cb.answer()
+        if await edit_screen(cb.message, text, markup):  # экран с таймером: запоминаем, чтобы обновлять
+            msg_id, is_caption = cb.message.message_id, bool(cb.message.photo)
+        else:
+            await drop(cb.message)
+            msg_id, is_caption = (await bot.send_message(cb.message.chat.id, text, reply_markup=markup)).message_id, False
+        db.execute("UPDATE orders SET buyer_msg=?, buyer_caption=? WHERE id=?", (msg_id, int(is_caption), oid))
+        db.commit()
+        start_gift_timer(bot, oid)
         return await send_order_to_admins(bot, oid, *admin_card(o))
     if method == "stars":
         # Счёт это отдельный тип сообщения, в него экран не превратить: экран становится шапкой заказа.
@@ -1107,9 +1120,29 @@ async def create_order(cb: CallbackQuery, state: FSMContext, bot: Bot):
 # (если звёздами не выходит, дарит подарок на ту же сумму). Админ получил, отправил GRAM,
 # жмёт «Звёзды получены, GRAM отправил».
 
+GIFT_TIMEOUT = 10 * 60  # сколько минут у покупателя на оплату
+GIFT_TASKS = set()       # живые таймеры (ссылки держим, чтобы задачи не собрал сборщик мусора)
+
+
+def timer_line(o):
+    left = (o["pay_deadline"] or 0) - time.time()
+    if o["status"] != "wait" or left <= 0:
+        return ""
+    return f"\n\n⏳ <b>Осталось {max(1, round(left / 60))} мин</b>, успей отправить звёзды!"
+
+
 async def gift_buyer_screen(bot: Bot, o):
     nick = await admin_nick(bot, o["admin_id"]) if o["admin_id"] else ""
     who = f"@{nick}" if nick else "админу"
+    if o["status"] == "expired":
+        text = ("⌛ <b>Время на оплату вышло, заявка удалена</b>\n\n"
+                "Оформи заявку заново, когда будешь готов оплатить.\n"
+                f"Если ты уже отправил звёзды, напиши {who}.")
+        rows = [[btn(f"✉️ Написать {who}", url=f"https://t.me/{nick}", style="primary")]] if nick else []
+        rows += [[btn("💎 Оформить заново", "act", style="success")], [HOME]]
+        return text, kb(*rows)
+    if o["status"] in ("done", "cancelled"):
+        return ("✅ Заявка выполнена." if o["status"] == "done" else "❌ Заявка отменена."), kb([HOME])
     text = ("🎁 <b>Заявка принята!</b>\n\n"
             f"Чтобы оплатить, отправь {who} <b>{int(o['amount'] or price_gift())} звёзд</b> "
             "(в профиле: «Подарок» → «Звёзды»).\n"
@@ -1117,10 +1150,64 @@ async def gift_buyer_screen(bot: Bot, o):
             f"на {int(o['amount'] or price_gift())} ⭐.\n\n"
             f"Получатель: <code>{html.escape(o['recipient'])}</code>\n"
             f"Получит: <b>{GRAM_AMOUNT} GRAM</b>\n\n"
-            "Как только админ получит звёзды, он отправит GRAM, и бот пришлёт уведомление.")
+            "Как только админ получит звёзды, он отправит GRAM, и бот пришлёт уведомление."
+            + timer_line(o))
     rows = [[btn(f"✉️ Написать {who}", url=f"https://t.me/{nick}", style="success")]] if nick else []
     rows.append([HOME])
     return text, kb(*rows)
+
+
+async def refresh_buyer_screen(bot: Bot, o):
+    """Перерисовывает экран заявки у покупателя (таймер, новый ник админа, итог)."""
+    if not o["buyer_msg"]:
+        return
+    text, markup = await gift_buyer_screen(bot, o)
+    try:
+        if o["buyer_caption"]:
+            await bot.edit_message_caption(chat_id=o["user_id"], message_id=o["buyer_msg"], caption=text,
+                                           reply_markup=markup)
+        else:
+            await bot.edit_message_text(text, chat_id=o["user_id"], message_id=o["buyer_msg"], reply_markup=markup,
+                                        disable_web_page_preview=True)
+    except TelegramBadRequest as e:
+        if "not modified" not in str(e):  # экран удалили или ушли в меню: просто перестаём его трогать
+            db.execute("UPDATE orders SET buyer_msg=NULL WHERE id=?", (o["id"],))
+            db.commit()
+    except Exception:
+        logging.warning("buyer screen %s failed", o["id"], exc_info=True)
+
+
+def start_gift_timer(bot: Bot, oid):
+    task = asyncio.create_task(gift_timer(bot, oid))
+    GIFT_TASKS.add(task)
+    task.add_done_callback(GIFT_TASKS.discard)
+
+
+async def gift_timer(bot: Bot, oid):
+    """Раз в минуту обновляет «Осталось N мин». Админ не подтвердил за 10 минут: заявка удаляется
+    (статус 'expired', у админа карточка закрывается), новая заявка пойдёт следующему админу по кругу."""
+    while True:
+        o = order(oid)
+        if not o or o["status"] != "wait" or not o["pay_deadline"]:
+            if o and o["status"] in ("done", "cancelled"):
+                await refresh_buyer_screen(bot, o)  # убрать таймер с экрана
+            return
+        left = o["pay_deadline"] - time.time()
+        if left <= 0:
+            return await expire_gift(bot, o)
+        await asyncio.sleep(min(60, left))
+        o = order(oid)
+        if o and o["status"] == "wait" and o["pay_deadline"] > time.time():
+            await refresh_buyer_screen(bot, o)
+
+
+async def expire_gift(bot: Bot, o):
+    if db.execute("UPDATE orders SET status='expired' WHERE id=? AND status='wait'", (o["id"],)).rowcount != 1:
+        return
+    db.commit()
+    o = order(o["id"])
+    await refresh_buyer_screen(bot, o)
+    await mark_order(bot, o["id"], "⌛ Не оплачено за 10 минут, заявка удалена", "таймер")
 
 
 @router.callback_query(F.data.regexp(r"^pass:\d+$"), F.from_user.id.in_(ADMIN_IDS))
@@ -1147,11 +1234,11 @@ async def pass_order(cb: CallbackQuery, bot: Bot):
     text, markup = admin_card(o)
     await send_order_to_admins(bot, o["id"], f"🔁 <b>Тебе передали заказ</b> от {html.escape(cb.from_user.first_name)}\n\n"
                                              + text, markup)
-    if o["method"] == "gift" and o["status"] == "wait":  # покупатель должен писать уже другому админу
+    if o["method"] == "gift" and o["status"] == "wait":  # писать и слать звёзды уже другому админу
+        await refresh_buyer_screen(bot, o)  # на экране с таймером сразу новый ник
         try:
-            text, markup = await gift_buyer_screen(bot, o)
-            await bot.send_message(o["user_id"], "🔁 Твою заявку передали другому админу.\n\n" + text,
-                                   reply_markup=markup)
+            await bot.send_message(o["user_id"], f"🔁 Твою заявку передали @{nick}. "
+                                                 "Звёзды отправляй ему, ник на экране заявки уже поменялся.")
         except Exception:
             logging.warning("buyer notify %s failed", o["user_id"], exc_info=True)
 
@@ -1497,7 +1584,8 @@ def admin_card(o):
                 f"Получатель: <code>{html.escape(o['recipient'])}</code>\n"
                 f"Ждём <b>{amount:g} ⭐</b> звёздами (или подарок на эту сумму), "
                 f"потом отправь <b>{GRAM_AMOUNT} GRAM</b>.\n"
-                "Звёзды придут с аккаунта покупателя, сверяй по нику и ID выше.")
+                "Звёзды придут с аккаунта покупателя, сверяй по нику и ID выше.\n"
+                f"⏳ Не подтвердишь за {GIFT_TIMEOUT // 60} минут, заявка удалится сама.")
         first = btn("✅ Звёзды получены, GRAM отправил", f"done:{oid}", style="success")
     else:
         text = (f"🆕 <b>Заказ #{oid}</b>\n"
@@ -1554,6 +1642,8 @@ async def admin_action(cb: CallbackQuery, bot: Bot):
         await bot.send_message(o["user_id"], buyer[0], reply_markup=buyer[1])
     except Exception:  # покупатель заблокировал бота: заказ всё равно отмечен
         logging.warning("buyer notify %s failed", o["user_id"], exc_info=True)
+    if o["method"] == "gift":  # таймер на экране заявки больше не нужен
+        await refresh_buyer_screen(bot, order(o["id"]))
 
 
 # ---------- отзывы ----------
@@ -1828,6 +1918,9 @@ async def main():
             ], scope=BotCommandScopeChat(chat_id=admin))
         except Exception:
             logging.warning("не удалось задать меню админу %s (он ещё не писал боту?)", admin)
+    # таймеры оплаты звёздами живут в памяти: после рестарта запускаем их заново (просроченные сразу удалятся)
+    for (oid,) in db.execute("SELECT id FROM orders WHERE status='wait' AND pay_deadline IS NOT NULL").fetchall():
+        start_gift_timer(bot, oid)
     await dp.start_polling(bot)
 
 
